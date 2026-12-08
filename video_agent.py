@@ -109,12 +109,13 @@ Rules:
   (01_, part2) suggest intended order.
 - The SAME file may appear MULTIPLE times with different trims. Intercutting
   (video1, video2, back to video1...) builds rhythm.
-- CAPTIONS: do NOT add any captions unless the user explicitly asks for them.
-  If the user asks, use at most 2, only where they add real meaning, and
-  only write what you actually know from the filename or content analysis —
-  never invent scene descriptions like "sunset" or "golden hour" unless that
-  is literally in the filename or frame description. Leave "caption" out of
-  every entry by default.
+- CAPTIONS: allowed, but only write what you actually know from the filename
+  or frame description. `archery_practice.mp4` → caption "Archery practice" is
+  fine. Never invent poetic descriptions like "golden hour", "sunset memories",
+  or "new beginnings" unless those words are literally in the filename or frame
+  analysis. Use at most one caption per 10 seconds of output. Leave "caption"
+  out when you have nothing concrete to say. Use "" for title unless the user
+  asks for one.
 - "start"/"end" trim a video (seconds, within its duration; both optional).
 - "duration" is required for images (2-6s). "zoom" (Ken Burns) is for images
   and static shots. "speed" 0.5-2.0. "bw" = black & white. "volume" 0.0-1.0.
@@ -251,7 +252,19 @@ def validate_plan(plan: dict, inventory: dict, idea: str = "") -> dict:
         item["volume"] = min(1.0, max(0.0, float(item.get("volume", 1.0))))
         tr = item.get("transition", "cut")
         item["transition"] = tr if tr in ("cut", "fade", "crossfade", "dip") else "cut"
-        if not item.get("caption") or not user_wants_captions:
+        # Strip captions that look like hallucinated filler.
+        # Keep captions that contain words actually from the filename.
+        caption = item.get("caption", "")
+        if caption:
+            FILLER = {"sunset", "sunrise", "golden hour", "new beginnings",
+                      "memories", "journey", "adventure", "magic", "dream",
+                      "beautiful", "amazing", "wonderful", "lovely", "glory"}
+            caption_words = set(caption.lower().split())
+            src_words = set(item["source"].replace("_"," ").replace("-"," ").lower().split())
+            # keep if any caption word appears in the filename, else check filler
+            if not (caption_words & src_words) and (caption_words & FILLER):
+                item.pop("caption", None)
+        elif not caption:
             item.pop("caption", None)
         clean.append(item)
         used_files.add(src)
@@ -263,8 +276,11 @@ def validate_plan(plan: dict, inventory: dict, idea: str = "") -> dict:
         sys.exit("All plan entries invalid.")
     plan["sequence"] = clean
     plan.setdefault("title", "")
-    # Strip title unless user asked for one
-    if not user_wants_captions:
+    # Strip title only if it's empty or pure filler
+    TITLE_FILLER = {"sunset memories", "golden moments", "our journey",
+                    "new beginnings", "the adventure", "beautiful moments",
+                    "memories", "highlights", "our story"}
+    if plan["title"].strip().lower() in TITLE_FILLER and not user_wants_captions:
         plan["title"] = ""
     plan.setdefault("orientation", "landscape")
     plan.setdefault("music_volume", 0.25)
