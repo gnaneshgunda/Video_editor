@@ -21,8 +21,8 @@ from pathlib import Path
 
 import requests
 
-INPUT_DIR = Path("input")
-OUTPUT_DIR = Path("output")
+INPUT_DIR  = Path(os.environ.get("VIDAGENT_INPUT_DIR",  "input"))
+OUTPUT_DIR = Path(os.environ.get("VIDAGENT_OUTPUT_DIR", "output"))
 GROQ_MODEL = os.environ.get("AGENT_MODEL", "openai/gpt-oss-120b")
 FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
 FPS = 24

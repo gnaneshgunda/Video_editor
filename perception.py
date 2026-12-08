@@ -154,6 +154,7 @@ def perceive(inventory: dict, input_dir: Path) -> dict:
             if desc:
                 content[i["file"]] = {"is_image": True, "desc": desc}
 
-    Path("output").mkdir(exist_ok=True)
-    Path("output/content.json").write_text(json.dumps(content, indent=1))
+    out_dir = Path(os.environ.get("VIDAGENT_OUTPUT_DIR", "output"))
+    out_dir.mkdir(exist_ok=True)
+    out_dir.joinpath("content.json").write_text(json.dumps(content, indent=1))
     return content
