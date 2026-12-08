@@ -224,15 +224,20 @@ def render(plan, inventory, W, H, input_dir, out_path="output/output.mp4"):
         vcur = prev
     filters.append(f"[{vcur}]fade=t=out:st={max(total-0.6, 0):.3f}:d=0.6[vout]")
 
-    # audio
+    # audio — each clip's audio trimmed to its duration, delayed to its start
     amix_in = []
     for i, e in enumerate(entries):
         ms = int(round(starts[i] * 1000))
+        clip_dur = e["dur"]
         if e["alabel"]:
-            filters.append(f"[{e['alabel']}]adelay={ms}:all=1[ad{i}]")
-        else:
+            # real audio: trim to clip duration then delay
             filters.append(
-                f"[{SILENT}:a]atrim=0:{e['dur']:.3f},asetpts=N/SR/TB,"
+                f"[{e['alabel']}]atrim=0:{clip_dur:.3f},asetpts=N/SR/TB,"
+                f"adelay={ms}:all=1[ad{i}]")
+        else:
+            # silent fill: trim anullsrc to clip duration then delay
+            filters.append(
+                f"[{SILENT}:a]atrim=0:{clip_dur:.3f},asetpts=N/SR/TB,"
                 f"adelay={ms}:all=1[ad{i}]")
         amix_in.append(f"[ad{i}]")
 
@@ -249,9 +254,11 @@ def render(plan, inventory, W, H, input_dir, out_path="output/output.mp4"):
     if len(amix_in) > 1:
         filters.append(
             f"{''.join(amix_in)}amix=inputs={len(amix_in)}:normalize=0"
-            f":duration=longest,alimiter=limit=0.95[aout]")
+            f":duration=longest,alimiter=limit=0.95,"
+            f"atrim=0:{total:.3f},asetpts=N/SR/TB[aout]")
     else:
-        filters.append(f"{amix_in[0]}anull[aout]")
+        filters.append(
+            f"{amix_in[0]}atrim=0:{total:.3f},asetpts=N/SR/TB[aout]")
 
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
     graph = ";".join(filters)
@@ -263,6 +270,7 @@ def render(plan, inventory, W, H, input_dir, out_path="output/output.mp4"):
             "-map", "[vout]", "-map", "[aout]",
             "-c:v", "libx264", "-preset", "medium", "-crf", "20",
             "-c:a", "aac", "-b:a", "160k", "-r", str(FPS),
+            "-t", f"{total:.3f}",   # hard cap: container never exceeds plan
             "-movflags", "+faststart", str(out_path)])
     print(f"[render] {n} entries, {len(filters)} filters, {total:.1f}s target")
     proc = subprocess.run(cmd, capture_output=True, text=True)
