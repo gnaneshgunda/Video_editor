@@ -10,199 +10,299 @@ This started as a learning project to understand AI agents (how an LLM + tools
 
 ---
 
-## What it does
-
-1. **Scans your media** — reads filenames (which you name descriptively),
-   resolutions, and durations
-2. **Watches the footage** — extracts frames, describes them with a vision
-   model, detects silence and scene boundaries
-3. **Plans the edit** — an LLM receives the full content analysis and your
-   rough idea ("punchy trailer", "dreamy montage", "documentary style"),
-   then outputs a structured edit plan: which clips, which trims, which
-   transitions, in what order
-4. **Renders** — a single ffmpeg filtergraph executes the plan at native C
-   speed; portrait/landscape is auto-detected from your majority media
-   orientation, and mixed-aspect clips are blur-padded (not cropped)
-
----
-
-## Project structure
+## Current Architecture (v1)
 
 ```
-agent.py          — the original chat agent (Groq LLM + calculator + web search)
-                    shows the core tool-call loop pattern
-
-video_agent.py    — the video editing agent
-                    scan → perceive → plan → validate → render
-
-perception.py     — the eyes
-                    extract_frames, detect_silence, detect_scene_cuts,
-                    describe_frames (vision LLM), describe_image
-
-ffmpeg_render.py  — the hands
-                    translates the JSON plan into one ffmpeg filter_complex
-                    command; blur-pad aspect correction; xfade transitions;
-                    zoompan Ken Burns; audio mixing
-
-app.py            — Streamlit web UI
-                    upload media, rename files (names = agent's perception),
-                    type rough idea, watch render live, play/download result
-```
-
----
-
-## How to run
-
-```bash
-# 1. activate venv and set Groq key
-source .venv/bin/activate
-export GROQ_API_KEY="gsk_..."   # console.groq.com/keys
-
-# 2. put your footage in input/, name files descriptively
-#    e.g. friends_laughing.mp4, wide_shot_sunset.mp4, close_up_hands.jpg
-
-# 3. CLI
-python video_agent.py "punchy short film, start wide, end on close-up"
-
-# 4. or the web UI
-streamlit run app.py
-```
-
-Output lands in `output/output.mp4`. The edit plan is saved to
-`output/plan.json` so you can read exactly what the agent decided and why.
-
-**Key naming tip:** filenames are the agent's primary perception channel for
-images and low-motion footage. `VID_0032.mp4` tells it nothing.
-`archery_aim_close_up.mp4` tells it the subject, action, and shot type.
-
----
-
-## Architecture: planner / executor
-
-The design is deliberately not a tool-call loop (like `agent.py`). The LLM
-never executes anything — it only outputs a JSON plan. A validation layer fixes
-or drops malformed entries, then the executor renders deterministically.
-
-```
-raw footage
-    │
-    ├─ ffprobe          → duration, resolution per file
-    ├─ ffmpeg scdet     → scene cut timestamps
-    ├─ ffmpeg silence   → dead-air ranges to avoid
-    └─ vision LLM       → frame-by-frame descriptions, energy scores
-    │
-    ▼
-LLM planner             → JSON edit plan
-    │
-    ▼
-validator               → clamp trims, drop hallucinated filenames, fix transitions
-    │
-    ▼
-ffmpeg filter_complex   → one command, renders at native speed
-    │
-    ▼
+input/
+  │
+  ├─ ffprobe            → duration, resolution per file
+  ├─ ffmpeg scdet       → pixel-diff scene timestamps
+  ├─ ffmpeg silence     → silent ranges
+  └─ vision LLM         → 1 frame/sec descriptions, energy scores
+  │
+  ▼
+LLM planner             → one-shot JSON plan (source, start, end, transition...)
+  │
+  ▼
+validator               → clamp trims, drop hallucinated filenames
+  │
+  ▼
+ffmpeg filter_complex   → renders at native speed
+  │
+  ▼
 output.mp4
 ```
 
-The LLM goes from being a blind guesser (picking trims at random) to a
-narrative director working from real scene data: what's in each frame, where
-the energy peaks, where there's silence, where natural cuts already exist.
+**Files:**
+- `agent.py` — the original chat agent (Groq LLM + calculator + web search),
+  shows the core tool-call loop pattern
+- `video_agent.py` — scan → perceive → plan → validate → render
+- `perception.py` — frame extraction, silence detection, scene detection,
+  vision LLM descriptions
+- `ffmpeg_render.py` — JSON plan → single ffmpeg filter_complex; blur-pad
+  aspect correction; xfade transitions; zoompan; audio mixing
+- `app.py` — Streamlit UI: upload, rename, describe idea, watch render, download
 
 ---
 
-## The gap: why Claude still edits better
+## Why the Current Architecture Fails
 
-This is worth being honest about. Claude has:
-- A large vision model that understands film language, not just object labels
-- Long context trained on editing tutorials, film theory, screenplay structure
-- Implicit understanding of pacing, shot grammar (wide → medium → close-up),
-  and narrative arc
+**1. Pre-segmentation happens too late (or not at all)**
+We feed whole raw files and scdet timestamps to the LLM and ask it to invent
+arbitrary `[start, end]` floats. LLMs are terrible at continuous temporal math.
+The model hallucinates timestamps, picks arbitrary thirds of clips, and has no
+real signal about where natural cuts exist.
 
-What we have is a text LLM planning from prose descriptions of frames. It
-reasons about editing but doesn't *feel* it. The two most important things that
-would close this gap aren't prompt engineering — they're better perception
-inputs and a brain that understands film language.
+**2. Perception is decoupled from motion and audio**
+Sampling one static frame per second misses action boundaries (when a movement
+starts or finishes) and dialogue/beat boundaries (where a sentence ends, where
+a musical bar lands). The LLM receives a prose description of a frozen frame
+and is expected to infer pacing from that.
+
+**3. Single-pass planning with no critique**
+Editing is iterative. Generating the entire plan in one shot guarantees
+compounding pacing errors — a bad early trim shifts every downstream timing
+decision. There is no mechanism to inspect the cut, flag dead air between
+shots, or catch jump cuts before the full render.
 
 ---
 
-## Open questions — where this needs to go
+## The Redesigned Architecture (v2 — in progress)
 
-These are the real research problems, not engineering tasks:
+**Candidate Atoms → Story Graph → Critic Loop**
 
-**1. Shot-type classification**
-Right now the LLM receives "two people walking" as a frame description. What
-it needs is "medium two-shot, static camera, low energy". Pre-trained models
-exist for this:
-- `aslakey/shot_scale` on HuggingFace — DinoV2 fine-tuned on 5000 hand-annotated
-  cinema frames, predicts extreme_close_up / close_up / medium / full / wide
-- `CinemaCLIP` (pip install cinemaclip) — 23 classifier heads: shot scale,
-  camera angle, lighting mood, color temperature, composition, motion type.
-  Built by cinema domain experts. This alone would transform what the planner
-  receives.
+Instead of asking the LLM to slice raw footage, deterministically slice the
+footage into atomic "usable takes" first, enrich each atom with cinematic
+metadata, then make the LLM act as a sequence assembler and critic.
 
-**2. Shot boundary detection trained on film**
-Our current `scdet` is a pixel-difference heuristic. TransNet V2 is a CNN
-trained on 1M+ real film transitions — it catches dissolves and soft cuts
-that scdet misses, with millisecond precision.
-- GitHub: `soCzech/TransNetV2` — pretrained weights included
+```
+RAW FOOTAGE + MUSIC / DIALOGUE TRACK
+       │
+       ├── 1. ATOMIZER  (deterministic CV + audio)
+       │      ├─ TransNetV2 / PySceneDetect   → hard & soft shot boundaries
+       │      ├─ faster-whisper               → word-level timestamps, dialogue lines
+       │      ├─ librosa / madmom             → beat grid, downbeats, RMS energy curve
+       │      └─ optical flow / frame diff    → motion peaks, static hold windows
+       │      ⇒  discrete Clip Atoms  e.g. A04: 00:12.4–00:15.8
+       │
+       ├── 2. CINEMA ENRICHER  (per-atom tagging)
+       │      ├─ CinemaCLIP / shot_scale      → shot scale (ECU/CU/MCU/MS/WS),
+       │      │                                  angle, lighting, motion type
+       │      ├─ Vision LLM (3-frame strip)   → start|mid|end contact sheet
+       │      │                                  → action arc, visual anchor,
+       │      │                                    camera motion
+       │      └─ Audio tag                    → speech | ambient | music_peak | silence
+       │
+       ├── 3. MULTI-STAGE PLANNER  (agentic loop, not one-shot)
+       │      ├─ Stage A  Director prompt    → 4–6 beat narrative outline,
+       │      │                                 candidate Atom IDs per beat
+       │      ├─ Stage B  Editor prompt      → enforce shot grammar
+       │      │                                 (WS→MS→CU progression,
+       │      │                                  no same-angle jump cuts,
+       │      │                                  pacing curve: shorter ASL
+       │      │                                  on high-energy beats)
+       │      ├─ Stage C  Beat/word snap     → deterministic code snaps every
+       │      │                                 cut to nearest downbeat, word
+       │      │                                 pause, or motion peak
+       │      └─ Stage D  Proxy critic       → render 360p proxy (~2s in ffmpeg)
+       │                                       → filmstrip of cut-point pairs
+       │                                       → Vision LLM flags jump cuts,
+       │                                         dead air, pacing mismatches
+       │                                       → 1–2 automated revision passes
+       │
+       └── 4. DETERMINISTIC RENDERER
+              └─ single-pass ffmpeg filter_complex
+                 full resolution + J/L-cut audio offsets + loudness norm
+```
 
-**3. A model that actually predicts edits, not just describes shots**
-The fundamental open question: given a set of raw footage clips with known
-shot types, what cut sequence makes cinematic sense?
+---
 
-**FilmGPT** (arxiv 2607.14645, June 2025) is the closest answer found so far.
-It is an autoregressive model trained on 1100 feature films that learns to
-predict the next shot from the previous context — the same way a language model
-predicts the next word. At inference, it uses footage-constrained decoding to
-select real clips from your input rather than generating new frames. It
-naturally learns idioms like establishing → medium → close-up, cutting on
-action, POV sequences. Whether the weights are public is unclear; if not, a
-lighter version trained on MovieNet (1100 films, scene/shot annotations) is
-buildable.
+## Upgrade Roadmap (ordered by ROI)
 
-**4. Audio-aware cutting**
-Human editors cut on beats, dialogue pauses, breath, and ambient sound peaks —
-not just on visual content. We detect silence but nothing more. A proper audio
-analysis layer (beat tracking, speech/music segmentation, energy envelope)
-would let the agent cut the way a music video editor or documentary editor
-actually works.
+### 1. Clip Atoms — stop asking the LLM for timestamps
 
-**5. The narrative layer**
-Even with perfect shot-type data, the edit still needs a story arc. Where do
-you establish the scene? When do you go to close-up? When do you cut away?
-These decisions are currently made by a general-purpose LLM with a vague
-system prompt. A model fine-tuned on annotated short films — with labeled
-narrative beats, pacing decisions, and editor's reasoning — would make
-fundamentally better decisions here. This is an open research problem.
+Never ask the LLM to invent `start_time` and `end_time` from scratch.
 
-**6. Feedback loop**
-Currently the agent edits blind: it generates a plan, renders it, done. A
-human editor watches the cut, marks what works and what doesn't, and iterates.
-Building a feedback loop where the agent can re-plan specific segments based on
-rejection notes ("this transition is too slow", "cut earlier here") would be
-the step that makes it actually useful in production.
+- Run **TransNetV2** to split at real camera cuts (pretrained weights:
+  `github.com/soCzech/TransNetV2`)
+- Further split long continuous takes (>6s) at motion valleys (OpenCV
+  frame-diff / optical flow magnitude) or speech pauses (faster-whisper
+  word timestamps)
+- Give the LLM a discrete catalog of Clip Atoms (`A01, A02, ...`) with
+  pre-validated boundaries, duration, and a 1-line action arc
+
+The LLM's job drops from continuous temporal regression (where it fails)
+to discrete sequence selection (`["A04", "A12", "A02", ...]`) — which is
+exactly what sequence models are good at.
+
+**New file:** `atomizer.py` — outputs `output/atoms.json`
+
+### 2. 3-Frame horizontal contact sheets
+
+Single-frame descriptions lose temporal direction. You can't tell if someone
+is sitting down or standing up from one frame.
+
+For each Clip Atom stitch its first, middle, and last frame side-by-side:
+
+```
+[ Start frame | Mid frame | End frame ]
+```
+
+Send that single image to the vision LLM and ask for structured JSON:
+```json
+{
+  "shot_scale": "MCU",
+  "camera_motion": "static",
+  "action_delta": "subject turns head toward door and smiles",
+  "visual_anchor": "center"
+}
+```
+
+`action_delta` (what changes from frame 1 to frame 3) is the key field —
+it tells the planner whether a clip has internal movement or is a static hold.
+`visual_anchor` prevents jarring jump cuts when two consecutive clips have
+subjects on opposite sides of frame.
+
+Alternatively, run **CinemaCLIP** (`pip install cinemaclip`) locally for
+shot scale, angle, lighting, and motion type with zero API cost — 23
+classifier heads, fine-tuned on real cinema by domain experts.
+
+### 3. Beat-snapping and audio-first cutting
+
+Human edits feel cohesive because cuts land on sound, not on visual convenience.
+
+**Music montage:**
+- Run `librosa.beat.beat_track` on the background track to extract downbeats
+- Let the LLM pick a duration bucket (short ~1.5s, medium ~3s, hold ~5s)
+- Python snaps the exact trim to the nearest musical bar before generating
+  the ffmpeg command
+
+**Dialogue / narrative:**
+- Run `faster-whisper` for word-level timestamps
+- Pad cuts: 120ms before first word, 180ms after last word so consonants
+  never clip
+- Support J-cuts and L-cuts in the ffmpeg audio filtergraph:
+  next clip's audio starts 0.5s under previous clip's video
+
+### 4. Three focused prompts + a critic step
+
+Replace one giant system prompt with separate concerns:
+
+**Director prompt (story arc):** given the brief and atom catalog, output only
+a narrative beat sheet — assign atom IDs to beats, not timestamps.
+
+**Editor prompt (shot grammar):** enforce explicit cinematography rules on the
+chosen sequence:
+- Scale progression: no WS→WS or CU→CU on same subject (jump cut)
+- Motion continuity: cut during movement, not after it stops
+- Pacing curve: decrease average shot length (ASL) during high-energy beats,
+  increase on emotional holds
+
+**Visual critic loop:** render a 360p proxy (ffmpeg `-preset ultrafast -crf 32`,
+takes ~2s), extract cut-point pairs as a filmstrip, feed back to vision LLM:
+*"flag any jarring jump cuts, dead air, or mismatched pacing"*. Run one
+automated revision pass before full-res render.
+
+### 5. Renderer fixes (immediate, low effort)
+
+- **Stop overusing xfade.** ~90% of real cinema editing uses straight cuts.
+  Cross-dissolves between every clip makes footage look like a slideshow.
+  Reserve `xfade` for scene/time transitions only.
+- **Cap B-roll duration.** A 4–6s static shot feels sluggish in a short film.
+  Cap action atoms at 1.2–2.8s unless dialogue is actively spoken.
+- **Loudness normalization.** Add `loudnorm` filter to the audio chain so
+  clips from different recording environments match in perceived volume.
+- **J/L-cuts.** Start next clip's audio 0.3–0.5s before the visual cut
+  (`adelay` + `acrossfade` in the ffmpeg graph). This is what separates
+  broadcast editing from amateur cuts.
+
+---
+
+## Open Research Questions
+
+These are genuinely unsolved problems, not engineering tasks:
+
+**Can a model learn *when* to cut from watching real films?**
+FilmGPT (arxiv 2607.14645, June 2025) attempts this — an autoregressive
+model trained on 1100 feature films that predicts the next shot from previous
+context, the same way a language model predicts the next word. It naturally
+learns idioms like establishing→medium→close-up and cutting on action. Whether
+the weights are public is unclear. A lighter version trained on the MovieNet
+dataset (1100 films, shot/scene annotations, `movienet.github.io`) is
+buildable. The question is whether film editing is learnable from pattern
+statistics alone, or whether it requires semantic understanding of narrative.
+
+**What does "pacing" mean as a learnable signal?**
+Average shot length (ASL) varies from ~12s (1930s studio era) to ~2s (modern
+action). But within a single short film, pacing is dynamic — it accelerates
+into action, slows on emotion, holds on reveals. No existing model formalizes
+this as a time-series prediction problem. Training a small regression head on
+ASL-per-scene curves from annotated films could give the planner a pacing
+budget per beat.
+
+**How do you evaluate an edit automatically?**
+Currently we can't measure whether the output is good without watching it.
+Human evaluation is expensive. The closest proxy metrics are: cut frequency vs.
+audio energy correlation, shot-scale variety score (did the edit use a range of
+scales or repeat the same framing?), and dialogue integrity (did any cuts clip
+spoken words?). None of these capture the full picture. An automated edit
+quality metric that correlates with human judgment is an open problem.
+
+**When does the LLM help vs. hurt?**
+The atom-selection step is sequence prediction over a known discrete set —
+this might be better served by a small trained model than a large general LLM.
+The narrative framing step (beat sheet, emotional arc) is where LLM reasoning
+genuinely helps. The boundary between "use a trained CV/audio model" and "use
+an LLM" is not obvious and probably depends on the editing task type.
+
+---
+
+## Related Work
+
+- **TransNetV2** — soCzech/TransNetV2 — shot boundary detection, pretrained
+- **CinemaCLIP** — github.com/Synopsis/cinemaclip — 23-head cinema classifier
+- **shot_scale** — huggingface.co/aslakey/shot_scale — DinoV2 fine-tune on
+  5000 annotated cinema frames
+- **what-a-shot** — huggingface.co/szymonrucinski/what-a-shot — ONNX,
+  runs on CPU with no PyTorch
+- **FilmGPT** — arxiv.org/abs/2607.14645 — autoregressive film editing model
+- **MovieNet** — movienet.github.io — 1100-film dataset with shot annotations
+- **faster-whisper** — github.com/SYSTRAN/faster-whisper — word-level speech
+  timestamps, runs locally
+- **librosa** — librosa.org — beat tracking, energy curves, onset detection
+
+---
+
+## Setup
+
+```bash
+source .venv/bin/activate
+export GROQ_API_KEY="gsk_..."   # console.groq.com/keys — free tier works
+
+# CLI
+python video_agent.py "punchy short film, start wide, end on close-up"
+
+# Web UI
+streamlit run app.py
+# → http://localhost:8501
+```
+
+Output: `output/output.mp4`, edit plan: `output/plan.json`
+
+**Naming tip:** filenames are the agent's primary content signal for footage
+the vision model hasn't analysed yet. `VID_0032.mp4` → useless.
+`archery_aim_close_up.mp4` → shot type, subject, action, all readable.
 
 ---
 
 ## Dependencies
 
 ```
-groq          — LLM API (planning, vision)
-ddgs          — web search (chat agent only)
-requests      — HTTP client
-streamlit     — web UI
-ffmpeg        — system install (rendering, probing, frame extraction)
+groq          LLM API (planning brain, vision)
+ddgs          web search (chat agent only)
+requests      HTTP client
+streamlit     web UI
+ffmpeg        system install — rendering, probing, frame extraction
 ```
 
-No MoviePy. All video compositing is done inside ffmpeg's C code.
-
----
-
-## Related work
-
-- **TransNet V2** — soCzech/TransNetV2 (shot boundary detection, pretrained)
-- **CinemaCLIP** — github.com/Synopsis/cinemaclip (23-head cinema classifier)
-- **shot_scale** — huggingface.co/aslakey/shot_scale (DinoV2 fine-tune)
-- **FilmGPT** — arxiv.org/abs/2607.14645 (autoregressive film editing model)
-- **MovieNet** — movienet.github.io (1100-film dataset with shot annotations)
-- **AutoCut** — huggingface.co/papers/2603.28366 (multimodal ad clipping)
+No MoviePy. All compositing runs inside ffmpeg.
