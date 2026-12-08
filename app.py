@@ -61,13 +61,20 @@ uploaded = st.file_uploader(
 
 if uploaded:
     INPUT_DIR.mkdir(exist_ok=True)
+    # Track what we've already saved this session so a rerun (e.g. after
+    # rename) doesn't re-write original files and undo the rename.
+    if "saved_files" not in st.session_state:
+        st.session_state.saved_files = {}
     for f in uploaded:
+        sig = (f.name, f.size)
+        if sig in st.session_state.saved_files:
+            continue          # already written this session, skip
         dest = INPUT_DIR / f.name
-        if dest.exists() and dest.stat().st_size == f.size:
-            continue  # already saved
-        with open(dest, "wb") as out:
-            out.write(f.getbuffer())
-    st.success(f"{len(uploaded)} file(s) in input/: " +
+        if not dest.exists():  # file may have been renamed; don't overwrite
+            with open(dest, "wb") as out:
+                out.write(f.getbuffer())
+        st.session_state.saved_files[sig] = True
+    st.success(f"{len(uploaded)} file(s) uploaded — " +
                ", ".join(f.name for f in uploaded))
 else:
     if INPUT_DIR.exists() and any(INPUT_DIR.iterdir()):
@@ -128,6 +135,7 @@ if media_files:
         if col_all.button("🗑 Remove ALL media", help="Deletes every media file in input/"):
             for p in media_files:
                 p.unlink()
+            st.session_state.pop("saved_files", None)
             st.rerun()
 
 idea = st.text_area(
