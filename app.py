@@ -85,17 +85,23 @@ media_files = ([p for p in sorted(INPUT_DIR.iterdir())
                if INPUT_DIR.exists() else [])
 
 if media_files:
-    with st.expander("✏️ Rename files so the agent knows what they show", expanded=len(media_files) < 8):
+    with st.expander("🗂 Manage files (rename so the agent knows content, remove what you don't want)",
+                     expanded=len(media_files) < 8):
         st.caption("The LLM never sees your video — the file NAME is what it "
-                    "plans from. e.g. `VID_20240312.mp4` → `sunset_beach.mp4`")
+                    "plans from. e.g. `VID_20240312.mp4` → `sunset_beach.mp4`. "
+                    "Removed files are deleted from input/.")
         new_names = {}
         for p in media_files:
-            col1, col2 = st.columns([1, 2])
+            col1, col2, col3 = st.columns([1, 2, 0.3])
             col1.code(p.name)
             new_names[p] = col2.text_input(
                 "new name (no extension)", value=p.stem,
                 key=f"rename_{p.name}", label_visibility="collapsed",
                 placeholder="descriptive name, words separated by _")
+            if col3.button("✕", key=f"del_{p.name}", help=f"Remove {p.name}"):
+                p.unlink()
+                st.cache_data.clear()
+                st.rerun()
 
         if st.button("Apply renames"):
             used, applied = set(), []
@@ -116,6 +122,12 @@ if media_files:
                 st.rerun()
             else:
                 st.info("Nothing to rename.")
+
+        _, _, col_all = st.columns([1, 1, 1])
+        if col_all.button("🗑 Remove ALL media", help="Deletes every media file in input/"):
+            for p in media_files:
+                p.unlink()
+            st.rerun()
 
 idea = st.text_area(
     "Your rough idea / instructions (optional)",
