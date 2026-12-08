@@ -1,5 +1,4 @@
 groq
 ddgs
-moviepy
 requests
 streamlit

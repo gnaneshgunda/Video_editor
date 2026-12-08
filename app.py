@@ -9,6 +9,7 @@ your files, plans the edit with the LLM, renders it, and plays the result
 in the browser.
 """
 
+import json
 import shutil
 import subprocess
 import sys
@@ -153,17 +154,22 @@ if st.button("🎬 Edit it", type="primary", disabled=not (uploaded or (INPUT_DI
         bufsize=1,
     )
     for raw in proc.stdout:
-        clean = raw.rstrip()
-        if not clean or clean.startswith(("chunk:", "frame_index")):
+        clean = raw.replace("\r", "\n").rstrip()
+        if (not clean or clean.startswith(("chunk:", "frame=", "frame_index"))
+                or "it/s" in clean or "size=" in clean):
             continue
         lines.append(clean)
-        log.code("\n".join(lines[-12:]), language=None)
+        log.code("\n".join(lines[-10:]), language=None)
 
     proc.wait()
     out_path = OUTPUT_DIR / "output.mp4"
 
     if proc.returncode == 0 and out_path.exists():
         log.success("Render complete!")
+        plan_file = OUTPUT_DIR / "plan.json"
+        if plan_file.exists():
+            with st.expander("📋 The agent's edit plan", expanded=False):
+                st.json(json.loads(plan_file.read_text()))
         st.video(str(out_path))
         with open(out_path, "rb") as f:
             st.download_button("⬇ Download output.mp4", f.read(),
