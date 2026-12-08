@@ -3,6 +3,9 @@
 __pycache__/
 *.pyc
 
+# Streamlit secrets (never commit — set via Streamlit Cloud dashboard)
+.streamlit/secrets.toml
+
 # Media (user's real footage shouldn't go to git; test media is regenerable)
 input/
 output/

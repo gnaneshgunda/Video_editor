@@ -10,6 +10,7 @@ in the browser.
 """
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -21,6 +22,17 @@ st.set_page_config(page_title="AI Video Editor", page_icon="🎬", layout="cente
 
 INPUT_DIR = Path("input")
 OUTPUT_DIR = Path("output")
+
+# ---- resolve API key: env var > st.secrets > nothing ----
+def _get_api_key() -> str:
+    if os.environ.get("GROQ_API_KEY"):
+        return os.environ["GROQ_API_KEY"]
+    try:
+        return st.secrets["GROQ_API_KEY"]
+    except Exception:
+        return ""
+
+GROQ_API_KEY = _get_api_key()
 
 st.title("🎬 AI Video Editor")
 st.caption(
@@ -39,10 +51,23 @@ with st.sidebar:
         "2. **Describe** the edit you want — or leave it blank and the agent "
         "chooses the style itself\n"
         "3. The LLM (Groq API) inventories the media and writes an edit plan\n"
-        "4. MoviePy renders it deterministically\n\n"
+        "4. ffmpeg renders it deterministically\n\n"
         "Reuse is allowed: the same clip can appear several times with "
         "different trims, intercut for rhythm."
     )
+
+    st.divider()
+    if GROQ_API_KEY:
+        st.success("Groq API key loaded ✓")
+    else:
+        st.error("No GROQ_API_KEY found")
+        st.markdown(
+            "Set it in `.streamlit/secrets.toml`:\n"
+            "```toml\nGROQ_API_KEY = \"gsk_...\"\n```\n"
+            "Or on Streamlit Cloud: **Settings → Secrets**"
+        )
+
+    st.divider()
     if not OUTPUT_DIR.exists():
         OUTPUT_DIR.mkdir(exist_ok=True)
     if OUTPUT_DIR.joinpath("output.mp4").exists():
@@ -143,7 +168,14 @@ idea = st.text_area(
     placeholder='e.g. "punchy trailer, fast cuts, end on the sunset, add captions"',
 )
 
-if st.button("🎬 Edit it", type="primary", disabled=not (uploaded or (INPUT_DIR.exists() and any(INPUT_DIR.iterdir())))):
+api_key = GROQ_API_KEY
+
+if st.button("🎬 Edit it", type="primary",
+             disabled=not api_key or not (uploaded or (INPUT_DIR.exists() and any(
+                 p for p in INPUT_DIR.iterdir() if p.suffix.lower() in MEDIA_EXT)))):
+    if not api_key:
+        st.error("No Groq API key — set it in .streamlit/secrets.toml or as env var.")
+        st.stop()
     INPUT_DIR.mkdir(exist_ok=True)
 
     # persist the idea where video_agent reads it
@@ -154,12 +186,14 @@ if st.button("🎬 Edit it", type="primary", disabled=not (uploaded or (INPUT_DI
 
     log = st.empty()
     lines = []
+    env = {**os.environ, "GROQ_API_KEY": api_key}
     proc = subprocess.Popen(
         [sys.executable, "video_agent.py"],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
         bufsize=1,
+        env=env,
     )
     for raw in proc.stdout:
         clean = raw.replace("\r", "\n").rstrip()
