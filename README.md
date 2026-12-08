@@ -58,3 +58,16 @@ file can appear many times with different trims, so the LLM can intercut
 
 `pip install -r requirements.txt` (groq, ddgs, moviepy, requests) and a
 system `ffmpeg`.
+
+## 3. `app.py` — web UI for the video editor
+
+```bash
+source .venv/bin/activate
+export GROQ_API_KEY="gsk_..."
+streamlit run app.py
+```
+
+Then open http://localhost:8501 in your browser: upload clips/images/music,
+type your rough idea (or leave blank for agent's choice), press "Edit it",
+watch the agent's plan and render log live, then play or download
+`output.mp4` right in the page.
