@@ -100,12 +100,15 @@ You reply with ONLY a JSON object (no markdown, no explanation) shaped like:
 }
 
 Rules:
-- FILENAMES TELL YOU WHAT EACH CLIP SHOWS. Use `name_meaning` to understand
-  content, pick story order, and match transitions to mood. Numbers in names
+- You also receive CONTENT ANALYSIS per video: frame descriptions
+  (what's happening + energy 0-10 + dead_air flag), silent audio ranges,
+  and scene-cut times. USE IT: cut away dead_air/silent moments, prefer
+  high-energy ranges, snap trims to scene_cut_times. Do NOT invent moments
+  that aren't there; cut what the analysis actually shows.
+- FILENAMES also carry meaning (name_meaning); numbers in names
   (01_, part2) suggest intended order.
 - The SAME file may appear MULTIPLE times with different trims. Intercutting
-  (video1, video2, back to video1...) builds rhythm. Pick the most interesting
-  moments; skip dead air.
+  (video1, video2, back to video1...) builds rhythm.
 - CAPTIONS ARE EXPENSIVE: use at most 2 short captions in the whole edit, only
   where they add meaning. Leave "caption" out otherwise. Use "" for title when
   the user didn't ask for one.
@@ -130,9 +133,11 @@ def parse_json(text: str) -> dict:
         raise
 
 
-def ask_brain(inventory: dict, idea: str) -> dict:
+def ask_brain(inventory: dict, idea: str, content: dict = None) -> dict:
     user_msg = (
         f"MEDIA INVENTORY:\n{json.dumps(inventory, indent=1)}\n\n"
+        f"CONTENT ANALYSIS (watched frames, silence, scene cuts):\n"
+        f"{json.dumps(content, indent=1)}\n\n"
         f"USER'S ROUGH IDEA: {idea or '(none given — you decide the style)'}"
     )
     api_key = os.environ.get("GROQ_API_KEY")
@@ -244,7 +249,14 @@ def main():
           f"{len(inventory['images'])} images, "
           f"{len(inventory['music'])} music file(s)")
 
-    plan = validate_plan(ask_brain(inventory, idea), inventory)
+    content = {}
+    try:
+        from perception import perceive
+        content = perceive(inventory, INPUT_DIR)
+    except Exception as e:
+        print(f"[perception] skipped ({e.__class__.__name__}: {e})")
+
+    plan = validate_plan(ask_brain(inventory, idea, content), inventory)
 
     OUTPUT_DIR.mkdir(exist_ok=True)
     (OUTPUT_DIR / "plan.json").write_text(json.dumps(plan, indent=1))
@@ -252,6 +264,14 @@ def main():
           f"~{est_duration(plan):.0f}s (saved output/plan.json)")
 
     W, H = (720, 1280) if str(plan["orientation"]).startswith("p") else (1280, 720)
+    # aspect-ratio safety: force output orientation to the media majority
+    from ffmpeg_render import majority_orientation
+    if majority_orientation(inventory) == "portrait" and H < W:
+        W, H = 720, 1280
+        print("[render] forcing portrait (majority of media is portrait)")
+    elif majority_orientation(inventory) == "landscape" and W < H:
+        W, H = 1280, 720
+        print("[render] forcing landscape (majority of media is landscape)")
 
     t0 = time.time()
     from ffmpeg_render import render
