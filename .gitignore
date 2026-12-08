@@ -1,0 +1,11 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Media (user's real footage shouldn't go to git; test media is regenerable)
+input/
+output/
+
+# OS
+.DS_Store
