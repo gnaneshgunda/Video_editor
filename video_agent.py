@@ -117,8 +117,16 @@ Rules:
   and static shots. "speed" 0.5-2.0. "bw" = black & white. "volume" 0.0-1.0.
 - "music_volume" 0.0-0.6; include even if no music exists.
 - Choose "orientation" from resolutions: mostly tall clips -> portrait.
-- Use every media file at least once. 6-20 entries. Total 15-60 seconds.
-- If the user gave instructions, follow them; otherwise you have creative freedom.
+- OUTPUT LENGTH RULE (most important): the user message tells you the total
+  raw footage duration. Your output must use AT LEAST 60% of that. If the
+  total raw footage is 3 minutes, the output must be at least 1m48s. Only
+  cut dead air, silence, and blurry/shaky moments — keep everything else.
+  Do not arbitrarily trim to a "highlight reel" unless the user explicitly
+  asks for one.
+- Number of sequence entries: use as many as needed to cover the footage.
+  There is no upper limit. For 3 minutes of footage expect 20-60 entries.
+- If the user gave instructions, follow them; otherwise assemble the footage
+  as a clean, well-paced edit that keeps most of what was shot.
 - Respond with JSON only."""
 
 
@@ -134,11 +142,16 @@ def parse_json(text: str) -> dict:
 
 
 def ask_brain(inventory: dict, idea: str, content: dict = None) -> dict:
+    total_raw = sum(v["duration_sec"] for v in inventory["videos"])
+    target_min = round(total_raw * 0.6, 1)
     user_msg = (
+        f"TOTAL RAW FOOTAGE: {total_raw:.1f}s "
+        f"({total_raw/60:.1f} min). "
+        f"Output must be at least {target_min:.1f}s ({target_min/60:.1f} min).\n\n"
         f"MEDIA INVENTORY:\n{json.dumps(inventory, indent=1)}\n\n"
         f"CONTENT ANALYSIS (watched frames, silence, scene cuts):\n"
         f"{json.dumps(content, indent=1)}\n\n"
-        f"USER'S ROUGH IDEA: {idea or '(none given — you decide the style)'}"
+        f"USER'S ROUGH IDEA: {idea or '(none given — assemble all footage into a clean edit)'}"
     )
     api_key = os.environ.get("GROQ_API_KEY")
     if api_key:
@@ -216,6 +229,19 @@ def validate_plan(plan: dict, inventory: dict) -> dict:
     plan.setdefault("title", "")
     plan.setdefault("orientation", "landscape")
     plan.setdefault("music_volume", 0.25)
+
+    # Warn if the LLM discarded most of the footage
+    total_raw = sum(v["duration_sec"] for v in inventory["videos"])
+    planned = sum(
+        float(it.get("end", 0) or 0) - float(it.get("start") or 0)
+        if known.get(it["source"]) is not None
+        else float(it.get("duration") or 3)
+        for it in clean
+    )
+    if total_raw > 30 and planned < total_raw * 0.4:
+        print(f"[plan] WARNING: plan covers only {planned:.0f}s of "
+              f"{total_raw:.0f}s raw footage ({planned/total_raw*100:.0f}%). "
+              f"Consider adding a more specific idea or the agent trimmed too aggressively.")
     return plan
 
 
