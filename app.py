@@ -24,7 +24,9 @@ OUTPUT_DIR = Path("output")
 st.title("🎬 AI Video Editor")
 st.caption(
     "Drop your clips and images below, describe the vibe, and the LLM agent "
-    "plans and renders the final cut — transitions, captions, pacing and all."
+    "plans and renders the final cut — transitions, captions, pacing and all. "
+    "💡 Tip: give files descriptive names (beach_sunset.mp4, first_steps.mp4) — "
+    "the agent reads the names to understand what each clip shows."
 )
 
 # ---------------------------------------------------------------- sidebar --

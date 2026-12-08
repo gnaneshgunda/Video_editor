@@ -39,25 +39,50 @@ IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 AUDIO_EXT = {".mp3", ".wav", ".m4a", ".ogg", ".flac"}
 
 
-def probe_duration(path: Path) -> float:
-    """Ask ffprobe how long a media file is."""
+def probe(path: Path, entries: str) -> str:
+    """Ask ffprobe for a value like duration or height."""
     out = subprocess.run(
-        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+        ["ffprobe", "-v", "error", "-show_entries", entries,
          "-of", "csv=p=0", str(path)],
         capture_output=True, text=True, check=True,
     )
-    return float(out.stdout.strip())
+    return out.stdout.strip()
+
+
+def probe_duration(path: Path) -> float:
+    return float(probe(path, "format=duration"))
+
+
+def probe_resolution(path: Path):
+    out = probe(path, "stream=width,height").splitlines()
+    if not out or not out[0]:
+        return None
+    w, h = out[0].split(",")
+    return int(w), int(h)
 
 
 def scan_media() -> dict:
-    """Build the inventory the LLM will 'see'."""
+    """Build the inventory the LLM will 'see'.
+
+    Filenames are the content signal: the user is encouraged to name
+    files descriptively (beach_sunset.mp4, birthday_cake.jpg), and the
+    LLM infers what each clip shows from the name.
+    """
     inventory = {"videos": [], "images": [], "music": []}
     for p in sorted(INPUT_DIR.iterdir()):
         if p.suffix.lower() in VIDEO_EXT:
+            res = probe_resolution(p) or (0, 0)
             inventory["videos"].append(
-                {"file": p.name, "duration_sec": round(probe_duration(p), 1)})
+                {"file": p.name,
+                 "name_meaning": p.stem.replace("_", " ").replace("-", " "),
+                 "duration_sec": round(probe_duration(p), 1),
+                 "resolution": f"{res[0]}x{res[1]}"})
         elif p.suffix.lower() in IMAGE_EXT:
-            inventory["images"].append({"file": p.name})
+            res = probe_resolution(p) or (0, 0)
+            inventory["images"].append(
+                {"file": p.name,
+                 "name_meaning": p.stem.replace("_", " ").replace("-", " "),
+                 "resolution": f"{res[0]}x{res[1]}"})
         elif p.suffix.lower() in AUDIO_EXT:
             inventory["music"].append({"file": p.name})
     return inventory
@@ -90,6 +115,12 @@ You reply with ONLY a JSON object (no markdown, no explanation) shaped like:
 }
 
 Rules:
+- FILENAMES TELL YOU WHAT EACH CLIP SHOWS. The user names files
+  descriptively: "beach_sunset.mp4" is a beach at sunset, "friends_laughing"
+  is people laughing. Use `name_meaning` to understand content, pick the
+  story order, write fitting captions, and match transitions to mood
+  (e.g. crossfade for dreamy, cut for energy, dip for chapter change).
+- Numbers in names like "01_", "part2" suggest the intended order — respect them.
 - The SAME file may appear in the sequence MULTIPLE times with DIFFERENT
   trims. Intercutting is encouraged: e.g. video1 0-3s, then video2 1-4s,
   then video1 4-6s, then a reaction shot, back to video1... Build rhythm.
@@ -101,6 +132,8 @@ Rules:
 - "speed" < 1 is slow motion (0.5 = half speed); "bw" is black & white;
   "volume" 0.0-1.0 controls that clip's own audio.
 - "music_volume" 0.0-0.6; include the key even if no music file exists.
+- Choose "orientation" from the resolutions: if most clips are taller than
+  wide, use "portrait"; if wider, "landscape".
 - Use every media file at least once. 6-20 sequence entries is good.
 - If the user gave instructions, follow them. If not, you have creative freedom.
 - Total length 15-60 seconds. Respond with JSON only."""
