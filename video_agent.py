@@ -109,9 +109,12 @@ Rules:
   (01_, part2) suggest intended order.
 - The SAME file may appear MULTIPLE times with different trims. Intercutting
   (video1, video2, back to video1...) builds rhythm.
-- CAPTIONS ARE EXPENSIVE: use at most 2 short captions in the whole edit, only
-  where they add meaning. Leave "caption" out otherwise. Use "" for title when
-  the user didn't ask for one.
+- CAPTIONS: do NOT add any captions unless the user explicitly asks for them.
+  If the user asks, use at most 2, only where they add real meaning, and
+  only write what you actually know from the filename or content analysis —
+  never invent scene descriptions like "sunset" or "golden hour" unless that
+  is literally in the filename or frame description. Leave "caption" out of
+  every entry by default.
 - "start"/"end" trim a video (seconds, within its duration; both optional).
 - "duration" is required for images (2-6s). "zoom" (Ken Burns) is for images
   and static shots. "speed" 0.5-2.0. "bw" = black & white. "volume" 0.0-1.0.
@@ -188,7 +191,7 @@ def ask_brain(inventory: dict, idea: str, content: dict = None) -> dict:
         sys.exit(f"No brain available (Groq/Ollama both failed: {e}).")
 
 
-def validate_plan(plan: dict, inventory: dict) -> dict:
+def validate_plan(plan: dict, inventory: dict, idea: str = "") -> dict:
     """Fix what we can, drop what we can't, before rendering."""
     if not isinstance(plan.get("sequence"), list) or not plan["sequence"]:
         sys.exit("Plan has no sequence entries.")
@@ -196,6 +199,9 @@ def validate_plan(plan: dict, inventory: dict) -> dict:
     known = {v["file"]: v["duration_sec"] for v in inventory["videos"]}
     for i in inventory["images"]:
         known[i["file"]] = None
+
+    user_wants_captions = any(w in idea.lower()
+        for w in ("caption", "text", "title", "subtitle", "label", "write"))
 
     clean, used_files = [], set()
     for idx, item in enumerate(plan["sequence"]):
@@ -215,7 +221,7 @@ def validate_plan(plan: dict, inventory: dict) -> dict:
         item["volume"] = min(1.0, max(0.0, float(item.get("volume", 1.0))))
         tr = item.get("transition", "cut")
         item["transition"] = tr if tr in ("cut", "fade", "crossfade", "dip") else "cut"
-        if not item.get("caption"):
+        if not item.get("caption") or not user_wants_captions:
             item.pop("caption", None)
         clean.append(item)
         used_files.add(src)
@@ -227,6 +233,9 @@ def validate_plan(plan: dict, inventory: dict) -> dict:
         sys.exit("All plan entries invalid.")
     plan["sequence"] = clean
     plan.setdefault("title", "")
+    # Strip title unless user asked for one
+    if not user_wants_captions:
+        plan["title"] = ""
     plan.setdefault("orientation", "landscape")
     plan.setdefault("music_volume", 0.25)
 
@@ -282,7 +291,7 @@ def main():
     except Exception as e:
         print(f"[perception] skipped ({e.__class__.__name__}: {e})")
 
-    plan = validate_plan(ask_brain(inventory, idea, content), inventory)
+    plan = validate_plan(ask_brain(inventory, idea, content), inventory, idea)
 
     OUTPUT_DIR.mkdir(exist_ok=True)
     (OUTPUT_DIR / "plan.json").write_text(json.dumps(plan, indent=1))
