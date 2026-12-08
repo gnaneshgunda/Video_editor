@@ -121,13 +121,12 @@ Rules:
 - "music_volume" 0.0-0.6; include even if no music exists.
 - Choose "orientation" from resolutions: mostly tall clips -> portrait.
 - OUTPUT LENGTH RULE (most important): the user message tells you the total
-  raw footage duration. Your output must use AT LEAST 60% of that. If the
-  total raw footage is 3 minutes, the output must be at least 1m48s. Only
-  cut dead air, silence, and blurry/shaky moments — keep everything else.
-  Do not arbitrarily trim to a "highlight reel" unless the user explicitly
-  asks for one.
-- Number of sequence entries: use as many as needed to cover the footage.
-  There is no upper limit. For 3 minutes of footage expect 20-60 entries.
+  raw footage duration and a DURATION GUIDANCE note. Follow that note exactly.
+  If the idea is a trailer/highlight → 30-90s is correct.
+  If the idea is a full assembly → use 80%+ of the footage.
+  If no idea is given → use 60%+ of the footage as a clean edit.
+  Never default to 15-30s just because that feels like a "highlight reel".
+- Number of sequence entries: use as many as needed. No upper limit.
 - If the user gave instructions, follow them; otherwise assemble the footage
   as a clean, well-paced edit that keeps most of what was shot.
 - Respond with JSON only."""
@@ -146,15 +145,46 @@ def parse_json(text: str) -> dict:
 
 def ask_brain(inventory: dict, idea: str, content: dict = None) -> dict:
     total_raw = sum(v["duration_sec"] for v in inventory["videos"])
-    target_min = round(total_raw * 0.6, 1)
+
+    # Infer edit style from the user's idea to set a sensible duration target
+    idea_lower = (idea or "").lower()
+    if any(w in idea_lower for w in ("trailer", "teaser", "highlight", "reel",
+                                      "short", "quick", "best of", "top")):
+        style = "trailer"
+        target_note = (
+            f"This is a TRAILER/HIGHLIGHT edit. Target 30-90 seconds. "
+            f"Pick only the best moments — aggressive trimming is correct here."
+        )
+    elif any(w in idea_lower for w in ("full", "everything", "all", "complete",
+                                        "whole", "assembly", "rough cut")):
+        style = "full"
+        target_note = (
+            f"This is a FULL ASSEMBLY edit. Use at least 80% of the raw footage "
+            f"({total_raw * 0.8:.0f}s). Only cut dead air and silence."
+        )
+    elif not idea_lower.strip():
+        style = "auto"
+        target_note = (
+            f"No specific style given. Make a clean edit using at least 60% of "
+            f"the raw footage ({total_raw * 0.6:.0f}s of {total_raw:.0f}s total). "
+            f"Cut dead air and silence but keep the substance."
+        )
+    else:
+        style = "custom"
+        target_note = (
+            f"Follow the user's idea. Total raw footage is {total_raw:.0f}s "
+            f"({total_raw/60:.1f} min). Match the output length to what the "
+            f"idea calls for — if it implies a short cut, make it short; if it "
+            f"implies a full edit, use most of the footage."
+        )
+
     user_msg = (
-        f"TOTAL RAW FOOTAGE: {total_raw:.1f}s "
-        f"({total_raw/60:.1f} min). "
-        f"Output must be at least {target_min:.1f}s ({target_min/60:.1f} min).\n\n"
+        f"TOTAL RAW FOOTAGE: {total_raw:.1f}s ({total_raw/60:.1f} min)\n"
+        f"DURATION GUIDANCE: {target_note}\n\n"
         f"MEDIA INVENTORY:\n{json.dumps(inventory, indent=1)}\n\n"
         f"CONTENT ANALYSIS (watched frames, silence, scene cuts):\n"
         f"{json.dumps(content, indent=1)}\n\n"
-        f"USER'S ROUGH IDEA: {idea or '(none given — assemble all footage into a clean edit)'}"
+        f"USER'S IDEA: {idea or '(none — make a clean full edit)'}"
     )
     api_key = os.environ.get("GROQ_API_KEY")
     if api_key:
@@ -239,7 +269,7 @@ def validate_plan(plan: dict, inventory: dict, idea: str = "") -> dict:
     plan.setdefault("orientation", "landscape")
     plan.setdefault("music_volume", 0.25)
 
-    # Warn if the LLM discarded most of the footage
+    # Warn if the LLM discarded most of the footage unexpectedly
     total_raw = sum(v["duration_sec"] for v in inventory["videos"])
     planned = sum(
         float(it.get("end", 0) or 0) - float(it.get("start") or 0)
@@ -247,10 +277,14 @@ def validate_plan(plan: dict, inventory: dict, idea: str = "") -> dict:
         else float(it.get("duration") or 3)
         for it in clean
     )
-    if total_raw > 30 and planned < total_raw * 0.4:
+    idea_lower = (idea or "").lower()
+    is_trailer = any(w in idea_lower for w in
+                     ("trailer", "teaser", "highlight", "reel", "short", "quick"))
+    threshold = 0.2 if is_trailer else 0.5
+    if total_raw > 30 and planned < total_raw * threshold:
         print(f"[plan] WARNING: plan covers only {planned:.0f}s of "
               f"{total_raw:.0f}s raw footage ({planned/total_raw*100:.0f}%). "
-              f"Consider adding a more specific idea or the agent trimmed too aggressively.")
+              f"{'(trailer mode — expected)' if is_trailer else 'LLM trimmed too aggressively.'}")
     return plan
 
 
