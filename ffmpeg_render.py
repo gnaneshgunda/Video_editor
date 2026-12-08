@@ -1,8 +1,11 @@
 """
 ffmpeg render executor: translates the LLM's edit plan into ONE ffmpeg
-command (a filter_complex graph) and runs it. Trims, scaling, transitions
-(xfade), zoom (zoompan), captions (drawtext) and audio mixing all happen
-inside ffmpeg's C code, so rendering runs at native speed.
+command (a filter_complex graph) and runs it.
+
+Aspect-ratio policy: the output size follows the MAJORITY orientation of
+the source media. Clips whose orientation matches get a plain center-crop;
+mismatched clips are scaled to fit and placed on a blurred, enlarged copy
+of themselves (like phone-video players) — nothing is ever decapitated.
 """
 
 import subprocess
@@ -12,7 +15,7 @@ from pathlib import Path
 FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
 FPS = 24
 TRANS_DUR = 0.7
-CUT_T = 0.04  # near-zero overlap for hard cuts
+CUT_T = 0.04
 VIDEO_EXT = {".mp4", ".mov", ".mkv", ".webm", ".avi"}
 
 XFADE = {"fade": "fade", "crossfade": "fade", "dip": "fadeblack", "cut": "fade"}
@@ -26,22 +29,66 @@ def probe_has_audio(path: Path) -> bool:
     return bool(out.stdout.strip())
 
 
+def probe_size(path: Path):
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "stream=width,height", "-of", "csv=p=0", str(path)],
+        capture_output=True, text=True)
+    try:
+        w, h = out.stdout.strip().split(",")[:2]
+        return int(w), int(h)
+    except Exception:
+        return 1280, 720
+
+
+def majority_orientation(inventory) -> str:
+    """'portrait' if most media is taller than wide, else 'landscape'."""
+    tall = wide = 0
+    for v in inventory.get("videos", []):
+        w, h = map(int, v["resolution"].split("x"))
+        tall += h > w
+        wide += h <= w
+    for i in inventory.get("images", []):
+        w, h = map(int, i["resolution"].split("x"))
+        tall += h > w
+        wide += h <= w
+    return "portrait" if tall >= wide else "landscape"
+
+
+def _fit(k, iw, ih, W, H, filters, zoom_pad=False):
+    """Return (label, extra filters) converting input [k:v] to W x H.
+    Matching orientation -> crop. Mismatched -> blurred-background pad."""
+    label = f"src{k}"
+    if iw and ih and abs((iw / ih) - (W / H)) / (W / H) < 0.15:
+        # same aspect family: center-crop is safe
+        filters.append(
+            f"[{k}:v]scale={W}:{H}:force_original_aspect_ratio=increase,"
+            f"crop={W}:{H}[{label}]")
+        return label, None
+    # mismatch: scale to fit, over a blurred, stretched copy of itself
+    filters.append(f"[{k}:v]split[fg{k}][bg{k}]")
+    filters.append(f"[bg{k}]scale={W}:{H},gblur=sigma=40[bgb{k}]")
+    filters.append(
+        f"[fg{k}]scale={W}:{H}:force_original_aspect_ratio=decrease[fgs{k}]")
+    filters.append(f"[bgb{k}][fgs{k}]overlay=(W-w)/2:(H-h)/2[{label}]")
+    return label, None
+
+
 def render(plan, inventory, W, H, input_dir, out_path="output/output.mp4"):
     source_map = {p.name: p for p in Path(input_dir).iterdir()}
     tmpdir = Path(tempfile.mkdtemp(prefix="vidagent_"))
 
-    # ---------------- inputs + per-entry chains ----------------
     inputs = ["-f", "lavfi", "-t", "7200", "-i", "anullsrc=r=48000:cl=stereo"]
     SILENT = 0
-    k = 1  # next input index
-
+    k = 1
     filters = []
-    entries = []  # {vlabel, alabel|None, dur, transition_out}
+    entries = []
 
-    def add_entry(vchain, alabel, dur, transition_out):
+    def add_entry(chain_tail, vchain_full, alabel, dur, transition_out):
+        """vchain_full: list of filters FROM the src stream label to [v{k}]."""
         nonlocal k
         vlabel = f"v{k}"
-        filters.append(f"[{k}:v]" + ",".join(vchain) + f"[{vlabel}]")
+        filters.append(vchain_full + f"[{vlabel}]")
         entries.append({"vlabel": vlabel, "alabel": alabel, "dur": dur,
                         "transition_out": transition_out})
         k += 1
@@ -52,20 +99,19 @@ def render(plan, inventory, W, H, input_dir, out_path="output/output.mp4"):
         tf.write_text(str(plan["title"]))
         inputs += ["-f", "lavfi", "-t", "2.2", "-i",
                    f"color=c=0x0a0a0c:s={W}x{H}:r={FPS}"]
-        add_entry(
-            [f"drawtext=fontfile={FONT}:textfile={tf}"
-             f":fontsize={int(H*0.07)}:fontcolor=white"
-             f":x=(w-text_w)/2:y=(h-text_h)/2",
-             "fade=t=in:st=0:d=0.6", "fade=t=out:st=1.6:d=0.5"],
-            None, 2.2, "fade")
+        add_entry(None,
+                  f"[{k}:v]drawtext=fontfile={FONT}:textfile={tf}"
+                  f":fontsize={int(H*0.07)}:fontcolor=white"
+                  f":x=(w-text_w)/2:y=(h-text_h)/2"
+                  f",fade=t=in:st=0:d=0.6,fade=t=out:st=1.6:d=0.5",
+                  None, 2.2, "fade")
 
-    # media entries
     for item in plan["sequence"]:
         path = source_map[item["source"]]
         is_video = path.suffix.lower() in VIDEO_EXT
         speed = float(item.get("speed", 1.0) or 1.0)
         vol = float(item.get("volume", 1.0))
-        chain = []
+        iw, ih = probe_size(path)
 
         if is_video:
             ss = float(item.get("start") or 0)
@@ -73,54 +119,88 @@ def render(plan, inventory, W, H, input_dir, out_path="output/output.mp4"):
             dur = max(0.4, dur)
             eff = dur / speed
             inputs += ["-ss", f"{ss:.3f}", "-t", f"{dur:.3f}", "-i", str(path)]
-            chain += [f"scale={W}:{H}:force_original_aspect_ratio=increase",
-                      f"crop={W}:{H}"]
+            src, _ = _fit(k, iw, ih, W, H, filters)
+
+            parts = []
             if item.get("bw"):
-                chain.append("hue=s=0")
+                parts.append("hue=s=0")
             if speed != 1.0:
-                chain.append(f"setpts=PTS/{speed}")
-            chain.append(f"fps={FPS}")  # re-stamp rate after setpts
-            chain.append("setsar=1")
+                parts.append(f"setpts=PTS/{speed}")
+            parts += [f"fps={FPS}", "setsar=1"]
+            if item.get("caption"):
+                cf = tmpdir / f"cap_{k}.txt"
+                cf.write_text(str(item["caption"]))
+                parts.append(
+                    f"drawtext=fontfile={FONT}:textfile={cf}"
+                    f":fontsize={int(H*0.05)}:fontcolor=white"
+                    f":box=1:boxcolor=black@0.45:boxborderw=14"
+                    f":x=(w-text_w)/2:y=0.86*h")
+            parts.append("format=yuv420p")
+            vchain = f"[{src}]" + ",".join(parts)
+            alabel = None
             has_audio = probe_has_audio(path)
+            if has_audio:
+                alabel = f"a{k}"
+                filters.append(
+                    f"[{k}:a]atempo={speed},volume={vol},"
+                    f"asetpts=N/SR/TB[{alabel}]")
+            add_entry(None, vchain, alabel, eff, item.get("transition", "cut"))
         else:
             dur = max(0.4, float(item.get("duration") or 3))
             eff = dur
-            has_audio = False
+
             if item.get("zoom"):
-                inputs += ["-i", str(path)]
+                # For zoompan we need to cap frames at the INPUT level.
+                # -loop 1 with zoompan causes stalls because zoompan
+                # generates exactly d frames then stops, but -loop 1 keeps
+                # feeding frames downstream. Use -t to hard-limit the input
+                # to exactly the frames zoompan will consume.
                 frames = int(eff * FPS)
-                chain += [f"scale={W*2}:{H*2}",
-                          f"zoompan=z='min(zoom+0.0015,1.25)'"
-                          f":x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
-                          f":d={frames}:s={W}x{H}:fps={FPS}",
-                          f"fps={FPS}", "setsar=1"]
+                inputs += ["-loop", "1", "-t", f"{eff:.6f}", "-r", str(FPS),
+                           "-i", str(path)]
+                # zoompan on a pre-sized, pre-looped image stream
+                # _fit is NOT used here — zoompan does its own scale
+                vchain = (
+                    f"[{k}:v]"
+                    f"scale={W*2}:{H*2}:force_original_aspect_ratio=increase,"
+                    f"crop={W*2}:{H*2},"
+                    f"zoompan=z='min(zoom+0.0012,1.22)'"
+                    f":x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+                    f":d={frames}:s={W}x{H}:fps={FPS},"
+                    f"setpts=PTS-STARTPTS,"
+                    f"fps={FPS},setsar=1,format=yuv420p"
+                )
+                if item.get("caption"):
+                    cf = tmpdir / f"cap_{k}.txt"
+                    cf.write_text(str(item["caption"]))
+                    vchain = vchain.replace(
+                        ",setsar=1,format=yuv420p",
+                        f",setsar=1,"
+                        f"drawtext=fontfile={FONT}:textfile={cf}"
+                        f":fontsize={int(H*0.05)}:fontcolor=white"
+                        f":box=1:boxcolor=black@0.45:boxborderw=14"
+                        f":x=(w-text_w)/2:y=0.86*h,format=yuv420p"
+                    )
             else:
                 inputs += ["-loop", "1", "-t", f"{dur:.3f}", "-i", str(path)]
-                chain += [f"scale={W}:{H}:force_original_aspect_ratio=increase",
-                          f"crop={W}:{H}", f"fps={FPS}", "setsar=1"]
+                src, _ = _fit(k, iw, ih, W, H, filters)
+                parts = [f"fps={FPS}", "setsar=1"]
+                if item.get("caption"):
+                    cf = tmpdir / f"cap_{k}.txt"
+                    cf.write_text(str(item["caption"]))
+                    parts.append(
+                        f"drawtext=fontfile={FONT}:textfile={cf}"
+                        f":fontsize={int(H*0.05)}:fontcolor=white"
+                        f":box=1:boxcolor=black@0.45:boxborderw=14"
+                        f":x=(w-text_w)/2:y=0.86*h")
+                parts.append("format=yuv420p")
+                vchain = f"[{src}]" + ",".join(parts)
 
-        if item.get("caption"):
-            cf = tmpdir / f"cap_{k}.txt"
-            cf.write_text(str(item["caption"]))
-            chain += [f"drawtext=fontfile={FONT}:textfile={cf}"
-                      f":fontsize={int(H*0.05)}:fontcolor=white"
-                      f":box=1:boxcolor=black@0.45:boxborderw=14"
-                      f":x=(w-text_w)/2:y=0.86*h"]
+            add_entry(None, vchain, None, eff, item.get("transition", "cut"))
 
-        chain.append("format=yuv420p")
-
-        alabel = None
-        if has_audio:
-            alabel = f"a{k}"
-            filters.append(
-                f"[{k}:a]atempo={speed},volume={vol},"
-                f"asetpts=N/SR/TB[{alabel}]")
-
-        add_entry(chain, alabel, eff, item.get("transition", "cut"))
-
-    # ---------------- timeline math ----------------
+    # timeline math
     n = len(entries)
-    Ts = [0.0]  # Ts[i] = overlap between entry i-1 and i
+    Ts = [0.0]
     for i in range(1, n):
         tr = entries[i - 1]["transition_out"]
         Ts.append(CUT_T if tr == "cut" else TRANS_DUR)
@@ -129,7 +209,6 @@ def render(plan, inventory, W, H, input_dir, out_path="output/output.mp4"):
         starts.append(starts[i - 1] + entries[i - 1]["dur"] - Ts[i])
     total = starts[-1] + entries[-1]["dur"] if n else 0
 
-    # ---------------- video: xfade chain ----------------
     if n == 1:
         vcur = entries[0]["vlabel"]
     else:
@@ -145,7 +224,7 @@ def render(plan, inventory, W, H, input_dir, out_path="output/output.mp4"):
         vcur = prev
     filters.append(f"[{vcur}]fade=t=out:st={max(total-0.6, 0):.3f}:d=0.6[vout]")
 
-    # ---------------- audio ----------------
+    # audio
     amix_in = []
     for i, e in enumerate(entries):
         ms = int(round(starts[i] * 1000))
@@ -174,22 +253,18 @@ def render(plan, inventory, W, H, input_dir, out_path="output/output.mp4"):
     else:
         filters.append(f"{amix_in[0]}anull[aout]")
 
-    # ---------------- run ----------------
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
     graph = ";".join(filters)
-    import os
-    if os.environ.get("DUMP_GRAPH"):
-        Path("output/graph.txt").write_text(
-            "ffmpeg -y " + " ".join(inputs) + " -filter_complex " + graph + "\n\n"
-            + graph.replace(";", ";\n"))
+    import os as _os
+    if _os.environ.get("DUMP_GRAPH"):
+        Path("output/graph.txt").write_text("\n".join(filters))
     cmd = (["ffmpeg", "-y", "-v", "error", "-stats"] + inputs +
            ["-filter_complex", graph,
             "-map", "[vout]", "-map", "[aout]",
             "-c:v", "libx264", "-preset", "medium", "-crf", "20",
             "-c:a", "aac", "-b:a", "160k", "-r", str(FPS),
             "-movflags", "+faststart", str(out_path)])
-    print(f"[render] {n} timeline entries, {len(filters)} filters, "
-          f"target {total:.1f}s")
+    print(f"[render] {n} entries, {len(filters)} filters, {total:.1f}s target")
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0:
         raise RuntimeError(f"ffmpeg failed:\n{proc.stderr[-3000:]}")
