@@ -75,6 +75,48 @@ else:
     else:
         st.info("No media yet — upload some clips to begin.")
 
+# ----------------------------------------------------------- rename panel --
+
+MEDIA_EXT = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".jpg", ".jpeg",
+             ".png", ".webp", ".mp3", ".wav", ".m4a", ".ogg", ".flac", ".bmp"}
+
+media_files = ([p for p in sorted(INPUT_DIR.iterdir())
+                if p.suffix.lower() in MEDIA_EXT]
+               if INPUT_DIR.exists() else [])
+
+if media_files:
+    with st.expander("✏️ Rename files so the agent knows what they show", expanded=len(media_files) < 8):
+        st.caption("The LLM never sees your video — the file NAME is what it "
+                    "plans from. e.g. `VID_20240312.mp4` → `sunset_beach.mp4`")
+        new_names = {}
+        for p in media_files:
+            col1, col2 = st.columns([1, 2])
+            col1.code(p.name)
+            new_names[p] = col2.text_input(
+                "new name (no extension)", value=p.stem,
+                key=f"rename_{p.name}", label_visibility="collapsed",
+                placeholder="descriptive name, words separated by _")
+
+        if st.button("Apply renames"):
+            used, applied = set(), []
+            for old, new in new_names.items():
+                new = (new or old.stem).strip().replace(" ", "_")
+                if not new or new == old.stem:
+                    continue
+                target, i = INPUT_DIR / f"{new}{old.suffix.lower()}", 1
+                base = target
+                while target.exists() or target.stem in used:
+                    i += 1
+                    target = INPUT_DIR / f"{base.stem}_{i}{base.suffix}"
+                old.rename(target)
+                used.add(target.stem)
+                applied.append(f"{old.name} → {target.name}")
+            if applied:
+                st.success("Renamed:\n" + "\n".join(f"• {a}" for a in applied))
+                st.rerun()
+            else:
+                st.info("Nothing to rename.")
+
 idea = st.text_area(
     "Your rough idea / instructions (optional)",
     placeholder='e.g. "punchy trailer, fast cuts, end on the sunset, add captions"',
