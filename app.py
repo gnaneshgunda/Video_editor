@@ -1,8 +1,8 @@
 """
-Web UI for the Video Editing Agent.
+AI Video Editor — two modes:
 
-Run with:
-    streamlit run app.py
+  Auto Edit   : upload → agent plans + renders → download mp4
+  Assisted    : upload → agent proposes plan → you review/tweak → render
 """
 
 import json
@@ -13,22 +13,20 @@ from pathlib import Path
 
 import streamlit as st
 
-st.set_page_config(page_title="AI Video Editor", page_icon="🎬", layout="centered")
+st.set_page_config(page_title="AI Video Editor", page_icon="🎬", layout="wide")
 
-# Repo root = directory this file lives in. All relative paths resolve here.
-REPO_ROOT = Path(__file__).parent.resolve()
-
-# Use /tmp on Streamlit Cloud (repo is read-only); fall back to repo-local dirs
-# locally (nicer for development).
-_on_cloud = not os.access(str(REPO_ROOT), os.W_OK)
-_base = Path("/tmp/vidagent") if _on_cloud else REPO_ROOT
-INPUT_DIR  = _base / "input"
-OUTPUT_DIR = _base / "output"
+REPO_ROOT   = Path(__file__).parent.resolve()
+_on_cloud   = not os.access(str(REPO_ROOT), os.W_OK)
+_base       = Path("/tmp/vidagent") if _on_cloud else REPO_ROOT
+INPUT_DIR   = _base / "input"
+OUTPUT_DIR  = _base / "output"
 INPUT_DIR.mkdir(parents=True, exist_ok=True)
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
+MEDIA_EXT = {".mp4", ".mov", ".mkv", ".webm", ".avi",
+             ".jpg", ".jpeg", ".png", ".webp", ".bmp",
+             ".mp3", ".wav", ".m4a", ".ogg", ".flac"}
 
-# ---- resolve API key: env var > st.secrets > nothing ----
 def _get_api_key() -> str:
     if os.environ.get("GROQ_API_KEY"):
         return os.environ["GROQ_API_KEY"]
@@ -39,55 +37,42 @@ def _get_api_key() -> str:
 
 GROQ_API_KEY = _get_api_key()
 
-# ------------------------------------------------------------------ page --
+# ------------------------------------------------------------------ header --
 
 st.title("🎬 AI Video Editor")
-st.caption(
-    "Drop your clips and images, describe the vibe, and the agent plans and "
-    "renders the final cut. "
-    "💡 Name files descriptively — `archery_aim.mp4` not `VID_001.mp4`."
-)
 
-# ---------------------------------------------------------------- sidebar --
+# ----------------------------------------------------------------- sidebar --
 
 with st.sidebar:
-    st.header("How it works")
-    st.markdown(
-        "1. **Upload** videos / images (and an mp3 for background music)\n"
-        "2. **Rename** files so the agent understands content\n"
-        "3. **Describe** the edit — or leave blank for creative freedom\n"
-        "4. The LLM writes an edit plan; ffmpeg renders it\n"
-    )
+    st.header("Settings")
 
-    st.divider()
     if GROQ_API_KEY:
         st.success("Groq API key loaded ✓")
     else:
         st.error("No GROQ_API_KEY found")
-        st.markdown(
-            "On Streamlit Cloud: **Settings → Secrets**\n"
-            "```toml\nGROQ_API_KEY = \"gsk_...\"\n```\n"
-            "Locally: set in `.streamlit/secrets.toml`"
-        )
+        st.markdown("Streamlit Cloud: **Settings → Secrets**\n"
+                    "```toml\nGROQ_API_KEY = \"gsk_...\"\n```")
+
+    st.divider()
+    mode = st.radio("Edit mode", ["🤖 Auto Edit", "✏️ Assisted Edit"],
+                    help="Auto: agent plans + renders in one shot.\n"
+                         "Assisted: agent proposes a plan, you tweak it, then render.")
 
     st.divider()
     if OUTPUT_DIR.joinpath("output.mp4").exists():
-        if st.button("🗑 Clear current output"):
+        if st.button("🗑 Clear output"):
             OUTPUT_DIR.joinpath("output.mp4").unlink(missing_ok=True)
+            st.session_state.pop("plan", None)
             st.rerun()
 
 # ------------------------------------------------------------------ upload --
 
-MEDIA_EXT = {".mp4", ".mov", ".mkv", ".webm", ".avi",
-             ".jpg", ".jpeg", ".png", ".webp", ".bmp",
-             ".mp3", ".wav", ".m4a", ".ogg", ".flac"}
-
+st.subheader("1. Upload media")
 uploaded = st.file_uploader(
-    "Upload media (video, images, music)",
-    type=["mp4", "mov", "mkv", "webm", "avi",
-          "jpg", "jpeg", "png", "webp",
-          "mp3", "wav", "m4a"],
+    "Videos, images, music",
+    type=["mp4","mov","mkv","webm","avi","jpg","jpeg","png","webp","mp3","wav","m4a"],
     accept_multiple_files=True,
+    label_visibility="collapsed",
 )
 
 if uploaded:
@@ -101,132 +86,261 @@ if uploaded:
         if not dest.exists():
             dest.write_bytes(f.getbuffer())
         st.session_state.saved_files[sig] = True
-    st.success(f"{len(uploaded)} file(s) uploaded — " +
-               ", ".join(f.name for f in uploaded))
-else:
-    media_in = [p for p in sorted(INPUT_DIR.iterdir())
-                if p.suffix.lower() in MEDIA_EXT] if INPUT_DIR.exists() else []
-    if media_in:
-        st.info("Files in input/: " + ", ".join(p.name for p in media_in))
-    else:
-        st.info("No media yet — upload some clips to begin.")
+    st.success(", ".join(f.name for f in uploaded) + " uploaded")
 
-# ----------------------------------------------------------- manage panel --
+# ------------------------------------------------------------ manage files --
 
-media_files = ([p for p in sorted(INPUT_DIR.iterdir())
-                if p.suffix.lower() in MEDIA_EXT]
-               if INPUT_DIR.exists() else [])
+media_files = sorted([p for p in INPUT_DIR.iterdir()
+                      if p.suffix.lower() in MEDIA_EXT]) if INPUT_DIR.exists() else []
 
 if media_files:
-    with st.expander(
-        "🗂 Manage files — rename so the agent knows content, remove what you don't want",
-        expanded=len(media_files) < 8
-    ):
-        st.caption(
-            "The LLM never sees your video — the filename is what it plans from. "
-            "`VID_001.mp4` → `archery_aim.mp4`"
-        )
+    with st.expander(f"🗂 Manage files ({len(media_files)} in input/)"):
+        st.caption("Rename files so the agent knows what each clip shows. "
+                   "`VID_001.mp4` → `archery_practice.mp4`")
         new_names = {}
         for p in media_files:
-            col1, col2, col3 = st.columns([1, 2, 0.3])
-            col1.code(p.name)
-            new_names[p] = col2.text_input(
-                "new name", value=p.stem, key=f"rename_{p.name}",
-                label_visibility="collapsed",
-                placeholder="descriptive_name_no_spaces")
-            if col3.button("✕", key=f"del_{p.name}", help=f"Remove {p.name}"):
+            c1, c2, c3 = st.columns([1.2, 2, 0.25])
+            c1.code(p.name, language=None)
+            new_names[p] = c2.text_input("", value=p.stem, key=f"rn_{p.name}",
+                                          label_visibility="collapsed")
+            if c3.button("✕", key=f"del_{p.name}"):
                 p.unlink()
                 st.rerun()
-
-        if st.button("Apply renames"):
-            used, applied = set(), []
-            for old, new_stem in new_names.items():
-                new_stem = (new_stem or old.stem).strip().replace(" ", "_")
-                if not new_stem or new_stem == old.stem:
+        col_r, col_c = st.columns([1, 1])
+        if col_r.button("Apply renames"):
+            applied, used = [], set()
+            for old, stem in new_names.items():
+                stem = (stem or old.stem).strip().replace(" ", "_")
+                if not stem or stem == old.stem:
                     continue
-                target = INPUT_DIR / f"{new_stem}{old.suffix.lower()}"
+                tgt = INPUT_DIR / f"{stem}{old.suffix.lower()}"
                 i = 1
-                while target.exists() or target.stem in used:
-                    i += 1
-                    target = INPUT_DIR / f"{new_stem}_{i}{old.suffix.lower()}"
-                old.rename(target)
-                used.add(target.stem)
-                applied.append(f"{old.name} → {target.name}")
+                while tgt.exists() or tgt.stem in used:
+                    i += 1; tgt = INPUT_DIR / f"{stem}_{i}{old.suffix.lower()}"
+                old.rename(tgt); used.add(tgt.stem)
+                applied.append(f"{old.name} → {tgt.name}")
             if applied:
-                st.success("Renamed:\n" + "\n".join(f"• {a}" for a in applied))
+                st.success("\n".join(f"• {a}" for a in applied))
                 st.rerun()
-            else:
-                st.info("Nothing to rename.")
-
-        _, _, col_all = st.columns([1, 1, 1])
-        if col_all.button("🗑 Remove ALL media"):
+        if col_c.button("🗑 Remove all"):
             for p in media_files:
                 p.unlink()
             st.session_state.pop("saved_files", None)
             st.rerun()
+else:
+    st.info("No media yet — upload clips above.")
 
-# -------------------------------------------------------------------- run --
+# --------------------------------------------------------------------- idea --
 
-idea = st.text_area(
-    "Your rough idea / instructions (optional)",
-    placeholder='"punchy trailer, fast cuts, end on the wide shot"',
-)
+st.subheader("2. Describe the edit")
+idea = st.text_area("", placeholder=(
+    '"trailer" / "full assembly" / "slow and cinematic" / '
+    '"punchy cuts synced to beat" — or leave blank'
+), label_visibility="collapsed")
 
-has_media = bool(media_files or uploaded)
-if st.button("🎬 Edit it", type="primary",
-             disabled=not GROQ_API_KEY or not has_media):
+has_media = bool(media_files)
 
-    if not GROQ_API_KEY:
-        st.error("Set GROQ_API_KEY in Streamlit Secrets first.")
-        st.stop()
+# ================================================================= AUTO MODE ==
 
-    if idea.strip():
-        (INPUT_DIR / "idea.txt").write_text(idea.strip())
-    else:
-        (INPUT_DIR / "idea.txt").unlink(missing_ok=True)
+if mode == "🤖 Auto Edit":
+    st.subheader("3. Run")
+    if st.button("🎬 Auto Edit", type="primary",
+                 disabled=not GROQ_API_KEY or not has_media):
+        if idea.strip():
+            (INPUT_DIR / "idea.txt").write_text(idea.strip())
+        else:
+            (INPUT_DIR / "idea.txt").unlink(missing_ok=True)
 
-    log = st.empty()
-    lines = []
-    env = {
-        **os.environ,
-        "GROQ_API_KEY": GROQ_API_KEY,
-        # tell video_agent.py where input/output live
-        "VIDAGENT_INPUT_DIR":  str(INPUT_DIR),
-        "VIDAGENT_OUTPUT_DIR": str(OUTPUT_DIR),
-    }
-    proc = subprocess.Popen(
-        [sys.executable, str(REPO_ROOT / "video_agent.py")],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
-        cwd=str(REPO_ROOT),
-        env=env,
-    )
-    for raw in proc.stdout:
-        clean = raw.replace("\r", "\n").rstrip()
-        if (not clean
-                or clean.startswith(("chunk:", "frame=", "frame_index"))
-                or "it/s" in clean or "size=" in clean):
-            continue
-        lines.append(clean)
-        log.code("\n".join(lines[-10:]), language=None)
+        log = st.empty()
+        lines = []
+        env = {**os.environ, "GROQ_API_KEY": GROQ_API_KEY,
+               "VIDAGENT_INPUT_DIR": str(INPUT_DIR),
+               "VIDAGENT_OUTPUT_DIR": str(OUTPUT_DIR)}
+        proc = subprocess.Popen(
+            [sys.executable, str(REPO_ROOT / "video_agent.py")],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, bufsize=1, cwd=str(REPO_ROOT), env=env)
+        for raw in proc.stdout:
+            clean = raw.replace("\r", "\n").rstrip()
+            if (not clean or any(clean.startswith(x) for x in
+                    ("chunk:", "frame=", "frame_index")) or
+                    "it/s" in clean or "size=" in clean):
+                continue
+            lines.append(clean)
+            log.code("\n".join(lines[-10:]), language=None)
+        proc.wait()
 
-    proc.wait()
-    out_path = OUTPUT_DIR / "output.mp4"
+        out_path = OUTPUT_DIR / "output.mp4"
+        if proc.returncode == 0 and out_path.exists():
+            log.success("Done!")
+            if (OUTPUT_DIR / "plan.json").exists():
+                with st.expander("📋 Edit plan"):
+                    st.json(json.loads((OUTPUT_DIR / "plan.json").read_text()))
+            st.video(str(out_path))
+            st.download_button("⬇ Download", out_path.read_bytes(),
+                               "output.mp4", "video/mp4")
+        else:
+            st.error(f"Failed (exit {proc.returncode}). Check the log above.")
 
-    if proc.returncode == 0 and out_path.exists():
-        log.success("Render complete!")
-        plan_file = OUTPUT_DIR / "plan.json"
-        if plan_file.exists():
-            with st.expander("📋 Agent's edit plan", expanded=False):
-                st.json(json.loads(plan_file.read_text()))
-        st.video(str(out_path))
-        with open(out_path, "rb") as fh:
-            st.download_button(
-                "⬇ Download output.mp4", fh.read(),
-                file_name="output.mp4", mime="video/mp4")
-    else:
-        st.error(
-            f"Agent failed (exit {proc.returncode}). "
-            "Check the log above. Is GROQ_API_KEY set in Streamlit Secrets?")
+# ============================================================= ASSISTED MODE ==
+
+else:
+    st.subheader("3. Generate plan")
+
+    # ---- step A: generate or show existing plan ----
+    gen_col, reset_col = st.columns([1, 1])
+    if gen_col.button("💡 Generate edit plan", type="primary",
+                      disabled=not GROQ_API_KEY or not has_media):
+        with st.spinner("Agent is planning the edit..."):
+            env = {**os.environ, "GROQ_API_KEY": GROQ_API_KEY,
+                   "VIDAGENT_INPUT_DIR": str(INPUT_DIR),
+                   "VIDAGENT_OUTPUT_DIR": str(OUTPUT_DIR)}
+            if idea.strip():
+                (INPUT_DIR / "idea.txt").write_text(idea.strip())
+            else:
+                (INPUT_DIR / "idea.txt").unlink(missing_ok=True)
+            result = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "video_agent.py"), "--plan-only"],
+                capture_output=True, text=True, cwd=str(REPO_ROOT), env=env)
+        if result.returncode == 0 and (OUTPUT_DIR / "plan.json").exists():
+            st.session_state.plan = json.loads(
+                (OUTPUT_DIR / "plan.json").read_text())
+            st.rerun()
+        else:
+            st.error("Planning failed:\n" + result.stdout[-2000:] +
+                     result.stderr[-500:])
+
+    if reset_col.button("🗑 Clear plan"):
+        st.session_state.pop("plan", None)
+        st.rerun()
+
+    # ---- step B: show and edit the plan ----
+    if "plan" in st.session_state:
+        plan = st.session_state.plan
+        seq  = plan.get("sequence", [])
+
+        st.subheader("4. Review & tweak")
+        st.caption("Change any field. Drag rows to reorder is not yet supported — "
+                   "use the ↑↓ buttons or just re-generate after giving clearer instructions.")
+
+        TRANSITIONS = ["cut", "fade", "crossfade", "dip"]
+        updated_seq = []
+
+        for i, item in enumerate(seq):
+            with st.expander(
+                f"Clip {i+1}: {item['source']}  |  "
+                f"{item.get('start','')!s}s–{item.get('end','')!s}s  |  "
+                f"{item.get('transition','cut')}",
+                expanded=False
+            ):
+                c1, c2, c3, c4 = st.columns([2, 1, 1, 1])
+                is_video = Path(item["source"]).suffix.lower() in \
+                           {".mp4",".mov",".mkv",".webm",".avi"}
+
+                # source (read-only label)
+                c1.markdown(f"**{item['source']}**")
+
+                if is_video:
+                    start = c2.number_input("Start (s)", value=float(item.get("start") or 0),
+                                            min_value=0.0, step=0.1, key=f"s_{i}")
+                    end   = c3.number_input("End (s)",   value=float(item.get("end") or 0),
+                                            min_value=0.0, step=0.1, key=f"e_{i}")
+                else:
+                    dur   = c2.number_input("Duration (s)", value=float(item.get("duration") or 3),
+                                            min_value=0.5, step=0.5, key=f"d_{i}")
+                    zoom  = c3.checkbox("Ken Burns zoom", value=bool(item.get("zoom")),
+                                        key=f"z_{i}")
+
+                tr  = c4.selectbox("Transition out", TRANSITIONS,
+                                   index=TRANSITIONS.index(item.get("transition","cut")),
+                                   key=f"tr_{i}")
+                cap = st.text_input("Caption (leave blank for none)",
+                                    value=item.get("caption",""), key=f"cap_{i}")
+
+                row_col1, row_col2, row_col3 = st.columns([1, 1, 2])
+                move_up   = row_col1.button("↑ Move up",   key=f"up_{i}",   disabled=i==0)
+                move_down = row_col2.button("↓ Move down", key=f"dn_{i}",   disabled=i==len(seq)-1)
+                remove    = row_col3.button("🗑 Remove this clip", key=f"rm_{i}")
+
+                entry = dict(item)
+                if is_video:
+                    entry["start"] = start
+                    entry["end"]   = end
+                else:
+                    entry["duration"] = dur
+                    entry["zoom"]     = zoom
+                entry["transition"] = tr
+                if cap.strip():
+                    entry["caption"] = cap.strip()
+                else:
+                    entry.pop("caption", None)
+
+                if remove:
+                    continue   # skip adding to updated_seq
+                if move_up:
+                    seq[i-1], seq[i] = seq[i], seq[i-1]
+                    st.session_state.plan["sequence"] = seq
+                    st.rerun()
+                if move_down:
+                    seq[i+1], seq[i] = seq[i], seq[i+1]
+                    st.session_state.plan["sequence"] = seq
+                    st.rerun()
+
+                updated_seq.append(entry)
+
+        st.session_state.plan["sequence"] = updated_seq
+
+        # natural language tweak
+        st.subheader("Or describe a change")
+        tweak = st.text_input("", placeholder=(
+            '"swap clip 2 and clip 4" / "make all transitions crossfade" / '
+            '"cut clip 3 to first 2 seconds"'),
+            label_visibility="collapsed")
+        if st.button("Apply suggestion") and tweak.strip():
+            with st.spinner("Applying..."):
+                env = {**os.environ, "GROQ_API_KEY": GROQ_API_KEY,
+                       "VIDAGENT_INPUT_DIR": str(INPUT_DIR),
+                       "VIDAGENT_OUTPUT_DIR": str(OUTPUT_DIR)}
+                current_plan = json.dumps(st.session_state.plan)
+                result = subprocess.run(
+                    [sys.executable, str(REPO_ROOT / "video_agent.py"),
+                     "--tweak", tweak, "--current-plan", current_plan],
+                    capture_output=True, text=True, cwd=str(REPO_ROOT), env=env)
+            if result.returncode == 0 and (OUTPUT_DIR / "plan.json").exists():
+                st.session_state.plan = json.loads(
+                    (OUTPUT_DIR / "plan.json").read_text())
+                st.rerun()
+            else:
+                st.error("Tweak failed: " + result.stdout[-1000:])
+
+        # ---- step C: render ----
+        st.subheader("5. Render")
+        if st.button("🎬 Render this plan", type="primary"):
+            (OUTPUT_DIR / "plan.json").write_text(
+                json.dumps(st.session_state.plan, indent=1))
+            log = st.empty()
+            lines = []
+            env = {**os.environ, "GROQ_API_KEY": GROQ_API_KEY,
+                   "VIDAGENT_INPUT_DIR": str(INPUT_DIR),
+                   "VIDAGENT_OUTPUT_DIR": str(OUTPUT_DIR)}
+            proc = subprocess.Popen(
+                [sys.executable, str(REPO_ROOT / "video_agent.py"), "--render-only"],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, bufsize=1, cwd=str(REPO_ROOT), env=env)
+            for raw in proc.stdout:
+                clean = raw.replace("\r", "\n").rstrip()
+                if (not clean or any(clean.startswith(x) for x in
+                        ("chunk:", "frame=")) or "it/s" in clean):
+                    continue
+                lines.append(clean)
+                log.code("\n".join(lines[-8:]), language=None)
+            proc.wait()
+
+            out_path = OUTPUT_DIR / "output.mp4"
+            if proc.returncode == 0 and out_path.exists():
+                log.success("Render complete!")
+                st.video(str(out_path))
+                st.download_button("⬇ Download", out_path.read_bytes(),
+                                   "output.mp4", "video/mp4")
+            else:
+                st.error("Render failed. Check log above.")

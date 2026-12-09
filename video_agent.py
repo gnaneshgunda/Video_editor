@@ -317,14 +317,95 @@ def est_duration(plan) -> float:
     return total
 
 
+def _resolve_orientation(plan, inventory):
+    from ffmpeg_render import majority_orientation
+    W, H = (720, 1280) if str(plan["orientation"]).startswith("p") else (1280, 720)
+    if majority_orientation(inventory) == "portrait" and H < W:
+        W, H = 720, 1280
+        print("[render] forcing portrait")
+    elif majority_orientation(inventory) == "landscape" and W < H:
+        W, H = 1280, 720
+        print("[render] forcing landscape")
+    return W, H
+
+
+TWEAK_PROMPT = """You are a video editor assistant. The user has an existing edit plan (JSON)
+and wants a small change. Apply ONLY the requested change and return the full updated
+plan as JSON. Do not change anything else. Reply with JSON only."""
+
+
+def apply_tweak(plan: dict, tweak: str, inventory: dict) -> dict:
+    """Ask the LLM to apply a small natural-language change to an existing plan."""
+    api_key = os.environ.get("GROQ_API_KEY")
+    if not api_key:
+        sys.exit("GROQ_API_KEY not set.")
+    msg = (f"CURRENT PLAN:\n{json.dumps(plan, indent=1)}\n\n"
+           f"AVAILABLE FILES: {[v['file'] for v in inventory['videos']] + [i['file'] for i in inventory['images']]}\n\n"
+           f"REQUESTED CHANGE: {tweak}")
+    r = requests.post(
+        "https://api.groq.com/openai/v1/chat/completions",
+        headers={"Authorization": f"Bearer {api_key}"},
+        json={"model": GROQ_MODEL,
+              "messages": [{"role": "system", "content": TWEAK_PROMPT},
+                           {"role": "user", "content": msg}],
+              "temperature": 0.3, "max_tokens": 3000},
+        timeout=120)
+    r.raise_for_status()
+    return parse_json(r.json()["choices"][0]["message"]["content"])
+
+
 def main():
-    if not INPUT_DIR.exists() or not any(INPUT_DIR.iterdir()):
-        sys.exit("Put some videos/images in ./input first.")
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("idea", nargs="?", default="")
+    parser.add_argument("--plan-only",    action="store_true",
+                        help="Generate plan.json only, do not render")
+    parser.add_argument("--render-only",  action="store_true",
+                        help="Render from existing plan.json, skip planning")
+    parser.add_argument("--tweak",        default="",
+                        help="Natural-language change to apply to existing plan")
+    parser.add_argument("--current-plan", default="",
+                        help="Current plan JSON string (used with --tweak)")
+    args = parser.parse_args()
+
     idea = ""
     if (INPUT_DIR / "idea.txt").exists():
         idea = (INPUT_DIR / "idea.txt").read_text().strip()
-    if len(sys.argv) > 1:
-        idea = (idea + "\n" if idea else "") + " ".join(sys.argv[1:])
+    if args.idea:
+        idea = (idea + "\n" if idea else "") + args.idea
+
+    # ---- render-only mode ----
+    if args.render_only:
+        pf = OUTPUT_DIR / "plan.json"
+        if not pf.exists():
+            sys.exit("No plan.json found. Generate a plan first.")
+        plan = json.loads(pf.read_text())
+        inventory = scan_media()
+        W, H = _resolve_orientation(plan, inventory)
+        t0 = time.time()
+        from ffmpeg_render import render
+        out = render(plan, inventory, W, H, INPUT_DIR)
+        print(f"[render] done in {time.time()-t0:.0f}s -> {out}")
+        return
+
+    # ---- tweak mode ----
+    if args.tweak:
+        pf = OUTPUT_DIR / "plan.json"
+        current = json.loads(args.current_plan) if args.current_plan else \
+                  json.loads(pf.read_text()) if pf.exists() else None
+        if not current:
+            sys.exit("No current plan to tweak.")
+        inventory = scan_media()
+        updated = validate_plan(apply_tweak(current, args.tweak, inventory),
+                                inventory, idea)
+        OUTPUT_DIR.mkdir(exist_ok=True)
+        pf.write_text(json.dumps(updated, indent=1))
+        print(f"[tweak] applied: {args.tweak}")
+        return
+
+    # ---- normal / plan-only mode ----
+    if not INPUT_DIR.exists() or not any(INPUT_DIR.iterdir()):
+        sys.exit("Put some videos/images in ./input first.")
 
     inventory = scan_media()
     if not (inventory["videos"] or inventory["images"]):
@@ -348,20 +429,14 @@ def main():
     print(f"[plan] {len(plan['sequence'])} clips, "
           f"~{est_duration(plan):.0f}s (saved output/plan.json)")
 
-    W, H = (720, 1280) if str(plan["orientation"]).startswith("p") else (1280, 720)
-    # aspect-ratio safety: force output orientation to the media majority
-    from ffmpeg_render import majority_orientation
-    if majority_orientation(inventory) == "portrait" and H < W:
-        W, H = 720, 1280
-        print("[render] forcing portrait (majority of media is portrait)")
-    elif majority_orientation(inventory) == "landscape" and W < H:
-        W, H = 1280, 720
-        print("[render] forcing landscape (majority of media is landscape)")
+    if args.plan_only:
+        return  # Assisted mode: stop here, let the UI show the plan
 
+    W, H = _resolve_orientation(plan, inventory)
     t0 = time.time()
     from ffmpeg_render import render
     out = render(plan, inventory, W, H, INPUT_DIR)
-    print(f"[render] done in {time.time() - t0:.0f}s -> {out}")
+    print(f"[render] done in {time.time()-t0:.0f}s -> {out}")
 
 
 if __name__ == "__main__":
