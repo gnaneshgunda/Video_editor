@@ -260,6 +260,14 @@ def render(plan, inventory, W, H, input_dir, out_path="output/output.mp4"):
         filters.append(
             f"{amix_in[0]}atrim=0:{total:.3f},asetpts=N/SR/TB[aout]")
 
+    # Build keyframe force list: every 2s + at every xfade transition point
+    kf_times = set()
+    for t_int in range(0, int(total) + 1, 2):
+        kf_times.add(float(t_int))
+    for s in starts:
+        kf_times.add(round(s, 3))
+    kf_list = ",".join(f"{t:.3f}" for t in sorted(kf_times) if t <= total)
+
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
     graph = ";".join(filters)
     import os as _os
@@ -269,17 +277,21 @@ def render(plan, inventory, W, H, input_dir, out_path="output/output.mp4"):
            ["-filter_complex", graph,
             "-map", "[vout]", "-map", "[aout]",
             "-c:v", "libx264",
-            "-profile:v", "high",       # Baseline/Main/High — all mobiles decode
-            "-level:v", "4.0",          # covers 1080p@30; safe for all phones
-            "-pix_fmt", "yuv420p",      # mobile HW decoders require 4:2:0
-            "-colorspace", "bt709",     # standard colour space for mobile
+            "-profile:v", "high",
+            "-level:v", "4.0",
+            "-pix_fmt", "yuv420p",
+            "-colorspace", "bt709",
             "-color_trc", "bt709",
             "-color_primaries", "bt709",
             "-preset", "medium", "-crf", "20",
+            "-g", str(FPS * 2),
+            "-keyint_min", str(FPS),
+            "-force_key_frames", kf_list,
+            "-sc_threshold", "0",
             "-c:a", "aac", "-b:a", "160k", "-ar", "44100",
             "-r", str(FPS),
             "-t", f"{total:.3f}",
-            "-movflags", "+faststart",  # play while downloading
+            "-movflags", "+faststart",
             str(out_path)])
     print(f"[render] {n} entries, {len(filters)} filters, {total:.1f}s target")
     proc = subprocess.run(cmd, capture_output=True, text=True)
