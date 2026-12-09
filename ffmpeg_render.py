@@ -126,7 +126,7 @@ def render(plan, inventory, W, H, input_dir, out_path="output/output.mp4"):
                 parts.append("hue=s=0")
             if speed != 1.0:
                 parts.append(f"setpts=PTS/{speed}")
-            parts += [f"fps={FPS}", "setsar=1"]
+            parts += ["setpts=PTS-STARTPTS", f"fps={FPS}", "setsar=1"]  # reset PTS, then stamp fps
             if item.get("caption"):
                 cf = tmpdir / f"cap_{k}.txt"
                 cf.write_text(str(item["caption"]))
@@ -184,7 +184,7 @@ def render(plan, inventory, W, H, input_dir, out_path="output/output.mp4"):
             else:
                 inputs += ["-loop", "1", "-t", f"{dur:.3f}", "-i", str(path)]
                 src, _ = _fit(k, iw, ih, W, H, filters)
-                parts = [f"fps={FPS}", "setsar=1"]
+                parts = ["setpts=PTS-STARTPTS", f"fps={FPS}", "setsar=1"]
                 if item.get("caption"):
                     cf = tmpdir / f"cap_{k}.txt"
                     cf.write_text(str(item["caption"]))
